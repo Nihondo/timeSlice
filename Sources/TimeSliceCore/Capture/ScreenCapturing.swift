@@ -2,8 +2,9 @@ import CoreGraphics
 import Foundation
 
 /// One captured foreground window image and metadata.
+/// `image` is `nil` when image capture was skipped for an excluded application/window.
 public struct CapturedWindow: @unchecked Sendable {
-    public let image: CGImage
+    public let image: CGImage?
     public let applicationName: String
     public let windowTitle: String?
     public let capturedAt: Date
@@ -12,7 +13,7 @@ public struct CapturedWindow: @unchecked Sendable {
     public let applicationBundlePath: String?
 
     public init(
-        image: CGImage,
+        image: CGImage?,
         applicationName: String,
         windowTitle: String? = nil,
         capturedAt: Date,
@@ -33,6 +34,17 @@ public struct CapturedWindow: @unchecked Sendable {
 /// Captures the frontmost window image.
 public protocol ScreenCapturing: Sendable {
     func captureFrontWindow() async throws -> CapturedWindow?
+    func captureFrontWindow(
+        shouldExcludeImage: @escaping @Sendable (_ applicationName: String, _ windowTitle: String?) -> Bool
+    ) async throws -> CapturedWindow?
+}
+
+public extension ScreenCapturing {
+    func captureFrontWindow(
+        shouldExcludeImage: @escaping @Sendable (_ applicationName: String, _ windowTitle: String?) -> Bool
+    ) async throws -> CapturedWindow? {
+        try await captureFrontWindow()
+    }
 }
 
 public enum ScreenCaptureError: LocalizedError {

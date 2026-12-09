@@ -5,9 +5,17 @@ import ScreenCaptureKit
 
 /// ScreenCaptureKit based implementation for foreground window capture.
 public final class ScreenCaptureManager: ScreenCapturing, @unchecked Sendable {
+    private struct CGWindowCandidate {
+        let windowID: CGWindowID
+        let frame: CGRect
+        let title: String?
+    }
+
     private let bundleIdentifierToSkip: String?
     private let browserURLResolver: (any BrowserURLResolving)?
     private let documentPathResolver: (any DocumentPathResolving)?
+    private let windowCacheLock = NSLock()
+    private var cachedWindowsByID: [CGWindowID: SCWindow] = [:]
 
     public init(
         bundleIdentifierToSkip: String? = Bundle.main.bundleIdentifier,
@@ -29,6 +37,12 @@ public final class ScreenCaptureManager: ScreenCapturing, @unchecked Sendable {
     }
 
     public func captureFrontWindow() async throws -> CapturedWindow? {
+        try await captureFrontWindow(shouldExcludeImage: { _, _ in false })
+    }
+
+    public func captureFrontWindow(
+        shouldExcludeImage: @escaping @Sendable (_ applicationName: String, _ windowTitle: String?) -> Bool
+    ) async throws -> CapturedWindow? {
         guard hasScreenCapturePermission() else {
             throw ScreenCaptureError.permissionDenied
         }
@@ -37,13 +51,58 @@ public final class ScreenCaptureManager: ScreenCapturing, @unchecked Sendable {
             throw ScreenCaptureError.frontmostApplicationNotFound
         }
         let frontmostApplicationName = frontmostApplication.localizedName ?? "Unknown"
-        let frontmostApplicationBundlePath = frontmostApplication.bundleURL?.path
 
         if let bundleIdentifierToSkip, frontmostApplication.bundleIdentifier == bundleIdentifierToSkip {
             return nil
         }
 
-        let shareableContent = try await SCShareableContent.current
+        let frontmostCandidate = resolveFrontmostWindowCandidate(
+            processIdentifier: frontmostApplication.processIdentifier
+        )
+
+        if shouldExcludeImage(frontmostApplicationName, frontmostCandidate?.title) {
+            guard let frontmostCandidate else {
+                throw ScreenCaptureError.targetWindowNotFound(applicationName: frontmostApplicationName)
+            }
+            return await makeCapturedWindow(
+                image: nil,
+                frontmostApplication: frontmostApplication,
+                windowTitle: frontmostCandidate.title
+            )
+        }
+
+        if let frontmostCandidate,
+           let cachedWindow = cachedWindow(for: frontmostCandidate.windowID),
+           isSameWindowSize(cachedWindow.frame, frontmostCandidate.frame) {
+            let resolvedTitle = frontmostCandidate.title ?? cachedWindow.title
+            if shouldExcludeImage(frontmostApplicationName, resolvedTitle) {
+                return await makeCapturedWindow(
+                    image: nil,
+                    frontmostApplication: frontmostApplication,
+                    windowTitle: resolvedTitle
+                )
+            }
+            do {
+                let capturedImage = try await captureWindowImage(
+                    window: cachedWindow,
+                    frame: frontmostCandidate.frame
+                )
+                return await makeCapturedWindow(
+                    image: capturedImage,
+                    frontmostApplication: frontmostApplication,
+                    windowTitle: resolvedTitle
+                )
+            } catch {
+                invalidateCachedWindow(for: frontmostCandidate.windowID)
+            }
+        }
+
+        let shareableContent = try await SCShareableContent.excludingDesktopWindows(
+            true,
+            onScreenWindowsOnly: true
+        )
+        updateWindowCache(with: shareableContent.windows)
+
         let targetWindows = shareableContent.windows.filter { window in
             guard window.isOnScreen else {
                 return false
@@ -65,21 +124,51 @@ public final class ScreenCaptureManager: ScreenCapturing, @unchecked Sendable {
 
         guard let targetWindow = resolveCaptureTargetWindow(
             from: targetWindows,
-            processIdentifier: frontmostApplication.processIdentifier
+            preResolvedFrontmostWindowID: frontmostCandidate?.windowID
         ) else {
             throw ScreenCaptureError.targetWindowNotFound(applicationName: frontmostApplicationName)
         }
 
-        let contentFilter = SCContentFilter(desktopIndependentWindow: targetWindow)
+        if shouldExcludeImage(frontmostApplicationName, targetWindow.title) {
+            return await makeCapturedWindow(
+                image: nil,
+                frontmostApplication: frontmostApplication,
+                windowTitle: targetWindow.title
+            )
+        }
+
+        let capturedImage = try await captureWindowImage(
+            window: targetWindow,
+            frame: targetWindow.frame
+        )
+
+        return await makeCapturedWindow(
+            image: capturedImage,
+            frontmostApplication: frontmostApplication,
+            windowTitle: targetWindow.title
+        )
+    }
+
+    private func captureWindowImage(window: SCWindow, frame: CGRect) async throws -> CGImage {
+        let contentFilter = SCContentFilter(desktopIndependentWindow: window)
         let streamConfiguration = SCStreamConfiguration()
-        streamConfiguration.width = Int(targetWindow.frame.width.rounded())
-        streamConfiguration.height = Int(targetWindow.frame.height.rounded())
+        streamConfiguration.width = max(1, Int(frame.width.rounded()))
+        streamConfiguration.height = max(1, Int(frame.height.rounded()))
         streamConfiguration.showsCursor = false
 
-        let capturedImage = try await SCScreenshotManager.captureImage(
+        return try await SCScreenshotManager.captureImage(
             contentFilter: contentFilter,
             configuration: streamConfiguration
         )
+    }
+
+    private func makeCapturedWindow(
+        image: CGImage?,
+        frontmostApplication: NSRunningApplication,
+        windowTitle: String?
+    ) async -> CapturedWindow {
+        let frontmostApplicationName = frontmostApplication.localizedName ?? "Unknown"
+        let frontmostApplicationBundlePath = frontmostApplication.bundleURL?.path
 
         let resolvedBrowserURL: String?
         if let bundleIdentifier = frontmostApplication.bundleIdentifier,
@@ -98,14 +187,42 @@ public final class ScreenCaptureManager: ScreenCapturing, @unchecked Sendable {
         }
 
         return CapturedWindow(
-            image: capturedImage,
+            image: image,
             applicationName: frontmostApplicationName,
-            windowTitle: targetWindow.title,
+            windowTitle: windowTitle,
             capturedAt: Date(),
             browserURL: resolvedBrowserURL,
             documentPath: resolvedDocumentPath,
             applicationBundlePath: frontmostApplicationBundlePath
         )
+    }
+
+    private func cachedWindow(for windowID: CGWindowID) -> SCWindow? {
+        windowCacheLock.withLock {
+            cachedWindowsByID[windowID]
+        }
+    }
+
+    private func updateWindowCache(with windows: [SCWindow]) {
+        var updatedCache: [CGWindowID: SCWindow] = [:]
+        updatedCache.reserveCapacity(windows.count)
+        for window in windows where window.isOnScreen && window.windowLayer == 0 && window.frame.width > 1 && window.frame.height > 1 {
+            updatedCache[window.windowID] = window
+        }
+        windowCacheLock.withLock {
+            cachedWindowsByID = updatedCache
+        }
+    }
+
+    private func invalidateCachedWindow(for windowID: CGWindowID) {
+        windowCacheLock.withLock {
+            _ = cachedWindowsByID.removeValue(forKey: windowID)
+        }
+    }
+
+    private func isSameWindowSize(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
+        Int(lhs.width.rounded()) == Int(rhs.width.rounded())
+            && Int(lhs.height.rounded()) == Int(rhs.height.rounded())
     }
 
     private func calculateWindowArea(_ frame: CGRect) -> CGFloat {
@@ -165,7 +282,7 @@ public final class ScreenCaptureManager: ScreenCapturing, @unchecked Sendable {
 
     private func resolveCaptureTargetWindow(
         from candidateWindows: [SCWindow],
-        processIdentifier: pid_t
+        preResolvedFrontmostWindowID: CGWindowID?
     ) -> SCWindow? {
         guard !candidateWindows.isEmpty else {
             return nil
@@ -180,12 +297,12 @@ public final class ScreenCaptureManager: ScreenCapturing, @unchecked Sendable {
         }
 
         if !activeNonOverlayWindows.isEmpty,
-           let frontmostWindowID = resolveFrontmostWindowID(processIdentifier: processIdentifier),
+           let frontmostWindowID = preResolvedFrontmostWindowID,
            let frontmostActiveWindow = activeNonOverlayWindows.first(where: { $0.windowID == frontmostWindowID }) {
             return frontmostActiveWindow
         }
 
-        if let frontmostWindowID = resolveFrontmostWindowID(processIdentifier: processIdentifier),
+        if let frontmostWindowID = preResolvedFrontmostWindowID,
            let frontmostWindow = candidateWindows.first(where: { $0.windowID == frontmostWindowID }) {
             if !isLikelyOverlayWindow(frontmostWindow) {
                 return frontmostWindow
@@ -204,7 +321,7 @@ public final class ScreenCaptureManager: ScreenCapturing, @unchecked Sendable {
             return preferredWindow
         }
 
-        if let frontmostWindowID = resolveFrontmostWindowID(processIdentifier: processIdentifier),
+        if let frontmostWindowID = preResolvedFrontmostWindowID,
            let frontmostWindow = candidateWindows.first(where: { $0.windowID == frontmostWindowID }) {
             return frontmostWindow
         }
@@ -217,7 +334,7 @@ public final class ScreenCaptureManager: ScreenCapturing, @unchecked Sendable {
         return resolveLargestWindow(from: candidateWindows)
     }
 
-    private func resolveFrontmostWindowID(processIdentifier: pid_t) -> CGWindowID? {
+    private func resolveFrontmostWindowCandidate(processIdentifier: pid_t) -> CGWindowCandidate? {
         guard processIdentifier > 0 else {
             return nil
         }
@@ -230,7 +347,7 @@ public final class ScreenCaptureManager: ScreenCapturing, @unchecked Sendable {
             return nil
         }
 
-        var fallbackWindowID: CGWindowID?
+        var fallbackCandidate: CGWindowCandidate?
 
         for windowInfo in windowInfoList {
             guard
@@ -245,25 +362,40 @@ public final class ScreenCaptureManager: ScreenCapturing, @unchecked Sendable {
                 continue
             }
 
+            let windowAlpha = (windowInfo[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            guard windowAlpha > 0 else {
+                continue
+            }
+
             guard let windowNumber = windowInfo[kCGWindowNumber as String] as? NSNumber else {
                 continue
             }
-            let windowID = CGWindowID(windowNumber.uint32Value)
-            if fallbackWindowID == nil {
-                fallbackWindowID = windowID
-            }
-
-            let windowBounds = resolveWindowBounds(from: windowInfo)
-            let windowName = windowInfo[kCGWindowName as String] as? String
-            if let windowBounds,
-               isLikelyOverlayWindow(frame: windowBounds, title: windowName) {
+            guard let windowBounds = resolveWindowBounds(from: windowInfo),
+                  windowBounds.width > 1,
+                  windowBounds.height > 1
+            else {
                 continue
             }
 
-            return windowID
+            let windowID = CGWindowID(windowNumber.uint32Value)
+            let windowName = windowInfo[kCGWindowName as String] as? String
+            let candidate = CGWindowCandidate(
+                windowID: windowID,
+                frame: windowBounds,
+                title: windowName
+            )
+            if fallbackCandidate == nil {
+                fallbackCandidate = candidate
+            }
+
+            if isLikelyOverlayWindow(frame: windowBounds, title: windowName) {
+                continue
+            }
+
+            return candidate
         }
 
-        return fallbackWindowID
+        return fallbackCandidate
     }
 
     private func resolveWindowBounds(from windowInfo: [String: Any]) -> CGRect? {

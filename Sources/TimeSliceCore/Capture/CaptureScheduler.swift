@@ -135,7 +135,14 @@ public actor CaptureScheduler {
         manualComment: String? = nil
     ) async -> CaptureCycleOutcome {
         do {
-            guard let capturedWindow = try await screenCapturer.captureFrontWindow() else {
+            let excludedApplications = configuration.excludedApplications
+            let excludedWindowTitles = configuration.excludedWindowTitles
+            guard let capturedWindow = try await screenCapturer.captureFrontWindow(
+                shouldExcludeImage: { applicationName, windowTitle in
+                    Self.matchesExcludedKeyword(applicationName, excludedKeywords: excludedApplications)
+                        || Self.matchesExcludedKeyword(windowTitle, excludedKeywords: excludedWindowTitles)
+                }
+            ) else {
                 return .skipped(.noWindow)
             }
             return try await processCapturedWindow(
@@ -152,17 +159,24 @@ public actor CaptureScheduler {
 
     public func prepareManualCaptureDraft() async -> ManualCapturePreparationOutcome {
         do {
-            guard let capturedWindow = try await screenCapturer.captureFrontWindow() else {
+            let excludedApplications = configuration.excludedApplications
+            let excludedWindowTitles = configuration.excludedWindowTitles
+            guard let capturedWindow = try await screenCapturer.captureFrontWindow(
+                shouldExcludeImage: { applicationName, windowTitle in
+                    Self.matchesExcludedKeyword(applicationName, excludedKeywords: excludedApplications)
+                        || Self.matchesExcludedKeyword(windowTitle, excludedKeywords: excludedWindowTitles)
+                }
+            ) else {
                 return .skipped(.noWindow)
             }
 
-            let isExcludedApplication = matchesExcludedKeyword(
+            let isExcludedApplication = Self.matchesExcludedKeyword(
                 capturedWindow.applicationName,
-                excludedKeywords: configuration.excludedApplications
+                excludedKeywords: excludedApplications
             )
-            let isExcludedWindowTitle = matchesExcludedKeyword(
+            let isExcludedWindowTitle = Self.matchesExcludedKeyword(
                 capturedWindow.windowTitle,
-                excludedKeywords: configuration.excludedWindowTitles
+                excludedKeywords: excludedWindowTitles
             )
             if isExcludedApplication || isExcludedWindowTitle {
                 let manualCaptureDraft = ManualCaptureDraft(
@@ -179,9 +193,13 @@ public actor CaptureScheduler {
                 return .prepared(manualCaptureDraft)
             }
 
+            guard let capturedImage = capturedWindow.image else {
+                return .skipped(.noWindow)
+            }
+
             let recognizedText: String
             do {
-                recognizedText = try await textRecognizer.recognizeText(from: capturedWindow.image)
+                recognizedText = try await textRecognizer.recognizeText(from: capturedImage)
             } catch {
                 recognizedText = ""
             }
@@ -189,7 +207,7 @@ public actor CaptureScheduler {
             let encodedImageData: Data?
             if configuration.shouldSaveImages {
                 encodedImageData = CaptureImageEncoder.encodeImage(
-                    capturedWindow.image,
+                    capturedImage,
                     format: configuration.imageFormat
                 )
             } else {
@@ -284,11 +302,11 @@ public actor CaptureScheduler {
             manualComment: manualComment
         )
 
-        let isExcludedApplication = matchesExcludedKeyword(
+        let isExcludedApplication = Self.matchesExcludedKeyword(
             capturedWindow.applicationName,
             excludedKeywords: configuration.excludedApplications
         )
-        let isExcludedWindowTitle = matchesExcludedKeyword(
+        let isExcludedWindowTitle = Self.matchesExcludedKeyword(
             capturedWindow.windowTitle,
             excludedKeywords: configuration.excludedWindowTitles
         )
@@ -313,9 +331,13 @@ public actor CaptureScheduler {
             return .saved(captureRecord)
         }
 
+        guard let capturedImage = capturedWindow.image else {
+            return .skipped(.noWindow)
+        }
+
         let recognizedText: String
         do {
-            recognizedText = try await textRecognizer.recognizeText(from: capturedWindow.image)
+            recognizedText = try await textRecognizer.recognizeText(from: capturedImage)
         } catch {
             guard isUserInitiatedCapture else {
                 throw error
@@ -323,7 +345,7 @@ public actor CaptureScheduler {
             recognizedText = ""
         }
         if !isUserInitiatedCapture {
-            let isExcludedByOcrText = matchesExcludedKeyword(
+            let isExcludedByOcrText = Self.matchesExcludedKeyword(
                 recognizedText,
                 excludedKeywords: configuration.excludedWindowTitles
             )
@@ -369,7 +391,7 @@ public actor CaptureScheduler {
         let imageData: Data?
         if configuration.shouldSaveImages {
             if let encodedImageData = CaptureImageEncoder.encodeImage(
-                capturedWindow.image,
+                capturedImage,
                 format: configuration.imageFormat
             ) {
                 imageData = encodedImageData
@@ -413,7 +435,7 @@ public actor CaptureScheduler {
         return .saved(captureRecord)
     }
 
-    private func matchesExcludedKeyword(_ text: String?, excludedKeywords: [String]) -> Bool {
+    private static func matchesExcludedKeyword(_ text: String?, excludedKeywords: [String]) -> Bool {
         guard let text else {
             return false
         }
