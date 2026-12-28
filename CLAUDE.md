@@ -26,7 +26,7 @@ open ./.xcode-derived/Build/Products/Debug/timeSlice.app
 
 ## Architecture
 
-**Xcode project (swift-tools-version: 6.2, macOS 14+)** with an app target, a one-shot OCR helper target, and Sparkle Swift Package dependency:
+**Xcode project (swift-tools-version: 6.2, macOS 26.2+)** with an app target, a one-shot OCR helper target, and Sparkle Swift Package dependency:
 
 - `timeSlice` — menu bar app target containing app-layer code (`Sources/timeSliceApp`) and core/business logic modules (`Sources/TimeSliceCore`), except the helper-only Vision implementation
 - `timeSliceOCR` — one-shot command-line helper (`Sources/timeSliceOCR` plus `VisionTextRecognizer.swift` and `TextRecognizing.swift`), built as an app dependency and signed/embedded at `Contents/Helpers/timeSliceOCR`

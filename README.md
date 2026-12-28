@@ -2,7 +2,7 @@
 
 **Under Development**
 
-timeSlice is a macOS Sonoma+ menu bar app that periodically captures the frontmost window, performs text recognition using the Vision Framework, and stores the results locally. By feeding the accumulated data to an AI agent CLI, you can automatically generate a daily work report.
+timeSlice is a menu bar app for macOS 26.2 (Tahoe) or later that periodically captures the frontmost window, performs text recognition using the Vision Framework, and stores the results locally. By feeding the accumulated data to an AI agent CLI, you can automatically generate a daily work report.
 
 ## Features
 - Periodic capture of the frontmost window (default: every 60 seconds)

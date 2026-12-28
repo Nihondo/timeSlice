@@ -26,7 +26,7 @@ open ./.xcode-derived/Build/Products/Debug/timeSlice.app
 
 ## Architecture
 
-**Xcode project (swift-tools-version: 6.2, macOS 14+)** with a single app target and Sparkle Swift Package dependency:
+**Xcode project (swift-tools-version: 6.2, macOS 26.2+)** with a single app target and Sparkle Swift Package dependency:
 
 - `timeSlice` — menu bar app target containing both app-layer code (`Sources/timeSliceApp`) and core/business logic modules (`Sources/TimeSliceCore`)
 - `Sparkle` — app update framework, pinned via Xcode Swift Package resolution (`minimumVersion = 2.9.1`)
